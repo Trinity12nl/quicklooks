@@ -3,7 +3,8 @@
 Deliberately awkward files, one per previewer. Each contains the cases that
 make a naive highlighter get it wrong — colons that are not key separators,
 `#` inside quoted strings, block scalars holding text that looks like markup.
-Space-bar them after installing to check nothing regressed. `lines.json` is
+`Tests/run.sh` renders each one and compares it with `Tests/golden`; space-bar
+them after installing to check the view as well. `lines.json` is
 JSONL behind a `.json` extension and should come out as three records.
 `Dockerfile` has a heredoc body full of instruction keywords that must stay
 literal, and a comment inside a `RUN` continuation.
@@ -11,14 +12,13 @@ literal, and a comment inside a `RUN` continuation.
 `sample.json5` is highlighted unvalidated. The dotfiles check routing by name:
 `.gitconfig` renders as INI, `.prettierrc` as JSONC, `.zshrc` and `.vimrc` with
 their own comment styles. `.binaryrc` is binary and should get the icon view.
-`sample.cfg` is a configparser `setup.cfg`: macOS types `.cfg` as TOML, but it
-must keep INI rules, so `;` and `#` inside a value are not comments, `version:`
-splits on its colon and `C:\tmp` does not. `sample.config` is a .NET
-`web.config`: XML under a name typed as TOML, so it must get the XML preview.
 `sample.py` has a docstring spanning lines that mentions keywords, and `#`
 inside a string; `sample.sql` doubles as the SQL sample. `sample.php` and
 `sample.js` have `//` and `#` inside strings, block comments that mention
 keywords, and PHP `$variables` and JS template literals.
+`sample.cfg` is a configparser `setup.cfg`: macOS types `.cfg` as TOML, but it
+must keep INI rules, so `;` and `#` inside a value are not comments, `version:`
+splits on its colon and `C:\tmp` does not.
 `sample.sqlite` is built from `sample.sql` (`sqlite3 sample.sqlite < sample.sql`)
 and holds a quoted table name, a `WITHOUT ROWID` table, an FTS5 table whose
 storage tables should fold away, generated and foreign-key columns, blobs,
@@ -39,4 +39,6 @@ mentions `ERRORS` after `INFO` (it counts as info), and a service-wrapper line.
 `sample.log.gz` are small archives of the other samples. `sample.vm`,
 `sample.jsp`, `sample.http`, `sample.drl` and `sample.snap` check that `//` in a
 URL is not a comment, and that each language's own comment syntax is.
+`sample.config` is a .NET `web.config`: XML under an extension typed as TOML,
+so it must get the XML preview, not INI colours.
 Space-bar the `samples` folder itself for the folder previewer.

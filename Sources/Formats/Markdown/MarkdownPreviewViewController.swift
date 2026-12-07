@@ -10,9 +10,10 @@ final class PreviewViewController: TextPreviewController {
     private let toggle = NSSegmentedControl(labels: ["Preview", "Source"], trackingMode: .selectOne,
                                             target: nil, action: nil)
     private var url: URL?
+    private var request = 0
     private var rendered: [Mode: NSAttributedString] = [:]
 
-    override class func render(url: URL) throws -> NSAttributedString {
+    nonisolated override class func render(url: URL) throws -> NSAttributedString {
         try MarkdownRenderer.render(url: url)
     }
 
@@ -35,30 +36,44 @@ final class PreviewViewController: TextPreviewController {
 
     override func preparePreviewOfFile(at url: URL) async throws {
         self.url = url
-        display(try text(for: .preview))
+        request += 1
+        let request = request
+        rendered = [:]
+        toggle.selectedSegment = Mode.preview.rawValue
+        let text = try await text(for: .preview, of: url)
+        if self.request == request { display(text) }
     }
 
     @objc private func switchMode() {
-        guard let chosen = Mode(rawValue: toggle.selectedSegment) else { return }
-        do {
-            display(try text(for: chosen))
-        } catch {
-            // Never a blank pane: say what went wrong where the text would be.
-            let message = NSMutableAttributedString()
-            message.t("Could not show \(chosen == .source ? "the source" : "the preview"): "
-                      + error.localizedDescription + "\n", PreviewStyle.error)
-            display(message)
+        guard let chosen = Mode(rawValue: toggle.selectedSegment), let url else { return }
+        let request = request
+        Task {
+            let shown: NSAttributedString
+            do {
+                shown = try await text(for: chosen, of: url)
+            } catch {
+                // Never a blank pane: say what went wrong where the text would be.
+                let message = NSMutableAttributedString()
+                message.t("Could not show \(chosen == .source ? "the source" : "the preview"): "
+                          + error.localizedDescription + "\n", PreviewStyle.error)
+                shown = message
+            }
+            // The switch or the file may have moved on while this one was rendering.
+            if self.request == request, toggle.selectedSegment == chosen.rawValue { display(shown) }
         }
     }
 
-    /// Each view is made once per file, on first use.
-    private func text(for mode: Mode) throws -> NSAttributedString {
+    /// Each view is made once per file, on first use, off the main thread.
+    /// `rendered` only ever holds views made for the latest call of
+    /// `preparePreviewOfFile`: a render that finishes after the next call is
+    /// not kept.
+    private func text(for mode: Mode, of url: URL) async throws -> NSAttributedString {
+        let request = request
         if let cached = rendered[mode] { return cached }
-        guard let url else { return NSAttributedString() }
-        let text = mode == .preview
-            ? try MarkdownRenderer.render(url: url)
-            : try MarkdownSourceRenderer.render(url: url)
-        rendered[mode] = text
+        let text = try await Self.rendering {
+            try mode == .preview ? MarkdownRenderer.render(url: url) : MarkdownSourceRenderer.render(url: url)
+        }
+        if self.request == request { rendered[mode] = text }
         return text
     }
 }

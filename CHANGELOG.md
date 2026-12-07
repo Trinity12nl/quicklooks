@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **TECH** Synced with the maker's version (upstream/main 5ace817, PR branches
+  #5 60a523b and #11 9af68b8, with his updated #2 c065171). New from upstream:
+  tests (`Tests/run.sh` with golden files), renderers hardened against damaged
+  files, a configurable font size (default 14 pt), review fixes in the Markdown
+  previewer (relative links, quoted headings, backtick runs), `.sql` also via
+  `org.iso.sql`, and his fixes on the INI/TOML and XML `.config` changes.
+  `install-dev-utis.sh` is gone, as upstream.
+
 - **NEW** Folder previewer: a folder shows a Finder-style list (name, date,
   size, kind, icons) with each subfolder open one level deep, its total and
   item count on top, and its path at the bottom; click a folder in the path to

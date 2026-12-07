@@ -11,25 +11,16 @@ import AppKit
 enum MarkdownRenderer {
 
     static func render(url: URL, maxBytes: Int = 2 << 20) throws -> NSAttributedString {
-        let size = fileSize(url) ?? 0
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        let data = try handle.read(upToCount: maxBytes) ?? Data()
-        var source = String(data: data, encoding: .utf8)
-            ?? String(data: data, encoding: .isoLatin1) ?? ""
-        source = source.replacingOccurrences(of: "\r\n", with: "\n")
-
-        let lines = source.reduce(into: 1) { n, c in if c == "\n" { n += 1 } }
-        var facts = ["\(lines.formatted()) line\(lines == 1 ? "" : "s")"]
-        if size > data.count { facts.append("first \(formatBytes(data.count)) shown") }
+        let text = try TextSource.read(url, maxBytes: maxBytes, maxLines: .max)
+        let source = text.lines.joined(separator: "\n")
 
         let (frontMatter, markdown) = splitFrontMatter(source)
         let parsed = try AttributedString(markdown: markdown, options: .init(
             allowsExtendedAttributes: true,
             interpretedSyntax: .full,
-            failurePolicy: .returnPartiallyParsedIfPossible))
+            failurePolicy: .returnPartiallyParsedIfPossible), baseURL: url)
 
-        let out = reportHeader(url, size: size, facts)
+        let out = text.header(url)
         if let frontMatter {
             let box = MarkdownBlock(.fill(MarkdownStyle.frontMatterFill), padding: 16, marginBelow: 18)
             out.append(NSAttributedString(string: frontMatter + "\n", attributes: [
@@ -99,14 +90,29 @@ private struct BlockWriter {
         }
         let color = quotes.isEmpty ? MarkdownStyle.text : MarkdownStyle.secondary
         let indent = CGFloat(max(lists.count - 1, 0)) * 24
+        let hanging: CGFloat = 24
+        let blocks = [quoteBlock].compactMap { $0 }
+
+        // Whatever kind of block opens a list item carries its marker, so a
+        // later paragraph of the same item never gets it instead.
+        let item = lists.isEmpty ? nil
+            : parts.first(where: { if case .listItem = $0.kind { return true }; return false })
+        var marker: String?
+        if let item, let list = lists.first, seenListItems.insert(item.identity).inserted {
+            marker = listMarker(item.kind, ordered: list.kind == .orderedList, depth: lists.count)
+        }
+        let itemStyle = MarkdownStyle.paragraph(indent: indent, hanging: hanging, after: 6, blocks: blocks)
 
         switch kind {
         case .header(let level):
             let rule: [NSTextBlock] = level <= 2 ? [MarkdownBlock(.dottedRule, marginBelow: 18)] : []
-            let style = MarkdownStyle.paragraph(before: level <= 2 ? 14 : 8, after: level <= 2 ? 8 : 10,
-                                                blocks: rule)
+            let style = MarkdownStyle.paragraph(indent: item == nil ? 0 : indent, hanging: item == nil ? 0 : hanging,
+                                                before: level <= 2 ? 14 : 8, after: level <= 2 ? 8 : 10,
+                                                blocks: blocks + rule)
+            if item != nil { out.append(bullet((marker ?? "") + "\t", style: style)) }
             out.append(inline(text, font: MarkdownStyle.heading(level), paragraph: style, color: color))
         case .codeBlock(let language):
+            if let marker { out.append(bullet(marker + "\t\n", style: itemStyle)) }
             var code = String(text.characters)
             if code.hasSuffix("\n") { code.removeLast() }
             let box = MarkdownBlock(.fill(MarkdownStyle.codeFill), padding: 18, marginBelow: 16)
@@ -116,26 +122,18 @@ private struct BlockWriter {
                 range: NSRange(location: 0, length: block.length))
             out.append(block)
         case .thematicBreak:
+            if let marker { out.append(bullet(marker + "\t\n", style: itemStyle)) }
             out.append(NSAttributedString(string: "\n", attributes: [
                 .font: NSFont.systemFont(ofSize: 4),
                 .paragraphStyle: MarkdownStyle.paragraph(after: 14, blocks: [MarkdownBlock(.dottedRule)])
             ]))
         default:
-            let blocks = [quoteBlock].compactMap { $0 }
-            if let item = parts.first(where: { if case .listItem = $0.kind { return true }; return false }),
-               let list = lists.first {
-                let marker = seenListItems.insert(item.identity).inserted
-                    ? listMarker(item.kind, ordered: list.kind == .orderedList, depth: lists.count) : nil
-                let hanging: CGFloat = 24
-                let style = MarkdownStyle.paragraph(indent: indent, hanging: hanging, after: 6, blocks: blocks)
-                var body = inline(text, font: MarkdownStyle.body, paragraph: style, color: color)
-                var bullet = marker.map { $0 + "\t" } ?? "\t"
-                (body, bullet) = taskBox(body, bullet: bullet, isFirst: marker != nil)
-                let line = NSMutableAttributedString(string: bullet, attributes: [
-                    .font: MarkdownStyle.body, .foregroundColor: MarkdownStyle.secondary, .paragraphStyle: style
-                ])
-                line.append(body)
-                out.append(line)
+            if item != nil {
+                var body = inline(text, font: MarkdownStyle.body, paragraph: itemStyle, color: color)
+                var lead = marker.map { $0 + "\t" } ?? "\t"
+                (body, lead) = taskBox(body, bullet: lead, isFirst: marker != nil)
+                out.append(bullet(lead, style: itemStyle))
+                out.append(body)
             } else {
                 out.append(inline(text, font: MarkdownStyle.body,
                                   paragraph: MarkdownStyle.paragraph(blocks: blocks), color: color))
@@ -157,6 +155,12 @@ private struct BlockWriter {
     }
 
     // MARK: lists
+
+    private func bullet(_ text: String, style: NSParagraphStyle) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [
+            .font: MarkdownStyle.body, .foregroundColor: MarkdownStyle.secondary, .paragraphStyle: style
+        ])
+    }
 
     private func listMarker(_ kind: PresentationIntent.Kind, ordered: Bool, depth: Int) -> String {
         guard case .listItem(let ordinal) = kind else { return "\u{2022}" }
