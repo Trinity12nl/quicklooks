@@ -10,15 +10,21 @@ import AppKit
 /// handled here: YAML front matter, task-list boxes and empty table cells.
 enum MarkdownRenderer {
 
+    /// Long lines are not cut as TextSource cuts them for the line-based
+    /// previewers: this text wraps, and a wrapped paragraph of 2 MB is laid
+    /// out as fast as 2 MB of short ones (0.6 s, measured). `maxBytes` is
+    /// the bound.
     static func render(url: URL, maxBytes: Int = 2 << 20) throws -> NSAttributedString {
         let text = try TextSource.read(url, maxBytes: maxBytes, maxLines: .max)
         let source = text.lines.joined(separator: "\n")
 
         let (frontMatter, markdown) = splitFrontMatter(source)
-        let parsed = try AttributedString(markdown: markdown, options: .init(
+        var options = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: true,
             interpretedSyntax: .full,
-            failurePolicy: .returnPartiallyParsedIfPossible), baseURL: url)
+            failurePolicy: .returnPartiallyParsedIfPossible)
+        options.appliesSourcePositionAttributes = true
+        let parsed = try AttributedString(markdown: markdown, options: options, baseURL: url)
 
         let out = text.header(url)
         if let frontMatter {
@@ -28,11 +34,14 @@ enum MarkdownRenderer {
                 .paragraphStyle: MarkdownStyle.paragraph(after: 0, lineSpacing: 2, blocks: [box])
             ]))
         }
-        var writer = BlockWriter(out: out)
+        var writer = BlockWriter(out: out, source: markdown.split(omittingEmptySubsequences: false) {
+            $0 == "\n" || $0 == "\r" || $0 == "\r\n"
+        }.map { Array($0.utf8) })
         for (intent, range) in parsed.runs[\.presentationIntent] {
             writer.write(parsed[range], intent: intent)
         }
         writer.finish()
+        text.writeFooter(into: out)
         return out
     }
 
@@ -53,14 +62,15 @@ enum MarkdownRenderer {
 private struct BlockWriter {
 
     let out: NSMutableAttributedString
+    let source: [[UInt8]]           // the lines as the parser counts them, for what it does not report
     private var seenListItems: Set<Int> = []
     private var quoteBlocks: [Int: MarkdownBlock] = [:]
-    private var table: (id: Int, grid: NSTextTable, columns: [PresentationIntent.TableColumn])?
+    private var table: (id: Int, grid: NSTextTable, columns: [PresentationIntent.TableColumn], around: [NSTextBlock])?
     private var row = -1
     private var nextColumn = 0
     private var previousList: Int?
 
-    init(out: NSMutableAttributedString) { self.out = out }
+    init(out: NSMutableAttributedString, source: [[UInt8]]) { self.out = out; self.source = source }
 
     mutating func write(_ text: AttributedSubstring, intent: PresentationIntent?) {
         let parts = intent?.components ?? []           // innermost first
@@ -73,43 +83,89 @@ private struct BlockWriter {
             out.append(inline(text, font: MarkdownStyle.body, paragraph: MarkdownStyle.paragraph()))
             return
         }
+        // Outermost first: a quote inside a list item starts where the item's
+        // text does, and only a quote around the list holds its marker.
+        var blocks: [NSTextBlock] = []
+        var depth = 0
+        var item: PresentationIntent.IntentType?
+        var itemBlocks: [NSTextBlock] = []
+        var itemDepth = 0
+        var marker: String?
+        var list: PresentationIntent.IntentType?
+        var listCount = 0
+        let hanging: CGFloat = 24
+        func markerStyle() -> NSParagraphStyle {
+            MarkdownStyle.paragraph(indent: CGFloat(max(itemDepth - 1, 0)) * 24, hanging: hanging,
+                                    after: 6, blocks: itemBlocks)
+        }
+        for p in parts.reversed() {
+            switch p.kind {
+            case .orderedList, .unorderedList:
+                depth += 1
+                listCount += 1
+                list = p
+            case .listItem:
+                if let lone = marker {
+                    closeTable()
+                    out.append(bullet(lone + "\t\n", style: markerStyle()))
+                }
+                (item, itemBlocks, itemDepth) = (p, blocks, depth)
+                marker = nil
+                if let list, seenListItems.insert(p.identity).inserted {
+                    marker = listMarker(p.kind, ordered: list.kind == .orderedList, depth: listCount)
+                }
+            case .blockQuote:
+                let block = quoteBlocks[p.identity] ?? {
+                    let b = MarkdownBlock(.quoteBar, marginBelow: blocks.isEmpty ? 14 : 0)
+                    b.setWidth(14, type: .absoluteValueType, for: .padding, edge: .minX)
+                    if depth > 0 { b.setWidth(CGFloat(depth) * 24, type: .absoluteValueType, for: .margin, edge: .minX) }
+                    return b
+                }()
+                quoteBlocks[p.identity] = block
+                blocks.append(block)
+                depth = 0
+            default:
+                break
+            }
+        }
+        let color = blocks.isEmpty ? MarkdownStyle.text : MarkdownStyle.secondary
+        let indent = CGFloat(max(depth - 1, 0)) * 24
+        let itemStyle = markerStyle()
+
+        let inItem = item != nil && blocks.count == itemBlocks.count
+        if !inItem, let lone = marker {
+            closeTable()
+            out.append(bullet(lone + "\t\n", style: itemStyle))
+            marker = nil
+        }
+
+        // A table, code block or rule in a list item starts where the item's
+        // text does: an unseen block around it holds that margin.
+        var boxed = blocks
+        if inItem {
+            let inset = NSTextBlock()
+            inset.setValue(100, type: .percentageValueType, for: .width)
+            inset.setWidth(indent + hanging, type: .absoluteValueType, for: .margin, edge: .minX)
+            boxed.append(inset)
+        }
+
         if case .tableCell(let column) = kind {
-            cell(text, column: column, parts: parts)
+            if let marker {
+                closeTable()
+                out.append(bullet(marker + "\t\n", style: itemStyle))
+            }
+            cell(text, column: column, parts: parts, around: boxed)
             return
         }
         closeTable()
 
-        let quotes = parts.filter { $0.kind == .blockQuote }
-        let quoteBlock = quotes.first.map { q in
-            quoteBlocks[q.identity] ?? {
-                let b = MarkdownBlock(.quoteBar, marginBelow: 14)
-                b.setWidth(14, type: .absoluteValueType, for: .padding, edge: .minX)
-                quoteBlocks[q.identity] = b
-                return b
-            }()
-        }
-        let color = quotes.isEmpty ? MarkdownStyle.text : MarkdownStyle.secondary
-        let indent = CGFloat(max(lists.count - 1, 0)) * 24
-        let hanging: CGFloat = 24
-        let blocks = [quoteBlock].compactMap { $0 }
-
-        // Whatever kind of block opens a list item carries its marker, so a
-        // later paragraph of the same item never gets it instead.
-        let item = lists.isEmpty ? nil
-            : parts.first(where: { if case .listItem = $0.kind { return true }; return false })
-        var marker: String?
-        if let item, let list = lists.first, seenListItems.insert(item.identity).inserted {
-            marker = listMarker(item.kind, ordered: list.kind == .orderedList, depth: lists.count)
-        }
-        let itemStyle = MarkdownStyle.paragraph(indent: indent, hanging: hanging, after: 6, blocks: blocks)
-
         switch kind {
         case .header(let level):
             let rule: [NSTextBlock] = level <= 2 ? [MarkdownBlock(.dottedRule, marginBelow: 18)] : []
-            let style = MarkdownStyle.paragraph(indent: item == nil ? 0 : indent, hanging: item == nil ? 0 : hanging,
+            let style = MarkdownStyle.paragraph(indent: inItem ? indent : 0, hanging: inItem ? hanging : 0,
                                                 before: level <= 2 ? 14 : 8, after: level <= 2 ? 8 : 10,
                                                 blocks: blocks + rule)
-            if item != nil { out.append(bullet((marker ?? "") + "\t", style: style)) }
+            if inItem { out.append(bullet((marker ?? "") + "\t", style: style)) }
             out.append(inline(text, font: MarkdownStyle.heading(level), paragraph: style, color: color))
         case .codeBlock(let language):
             if let marker { out.append(bullet(marker + "\t\n", style: itemStyle)) }
@@ -118,20 +174,20 @@ private struct BlockWriter {
             let box = MarkdownBlock(.fill(MarkdownStyle.codeFill), padding: 18, marginBelow: 16)
             let block = MarkdownCode.highlight(code + "\n", language: language)
             block.addAttribute(.paragraphStyle, value: MarkdownStyle.paragraph(
-                indent: indent, after: 0, lineSpacing: 3, blocks: [quoteBlock, box].compactMap { $0 }),
+                after: 0, lineSpacing: 3, blocks: boxed + [box]),
                 range: NSRange(location: 0, length: block.length))
             out.append(block)
         case .thematicBreak:
             if let marker { out.append(bullet(marker + "\t\n", style: itemStyle)) }
             out.append(NSAttributedString(string: "\n", attributes: [
                 .font: NSFont.systemFont(ofSize: 4),
-                .paragraphStyle: MarkdownStyle.paragraph(after: 14, blocks: [MarkdownBlock(.dottedRule)])
+                .paragraphStyle: MarkdownStyle.paragraph(after: 14, blocks: boxed + [MarkdownBlock(.dottedRule)])
             ]))
         default:
-            if item != nil {
+            if inItem {
                 var body = inline(text, font: MarkdownStyle.body, paragraph: itemStyle, color: color)
                 var lead = marker.map { $0 + "\t" } ?? "\t"
-                (body, lead) = taskBox(body, bullet: lead, isFirst: marker != nil)
+                (body, lead) = taskBox(body, bullet: lead, isFirst: marker != nil && startsWithTaskMarker(text))
                 out.append(bullet(lead, style: itemStyle))
                 out.append(body)
             } else {
@@ -168,6 +224,19 @@ private struct BlockWriter {
         return ["\u{2022}", "\u{25E6}", "\u{25AA}"][(depth - 1) % 3]
     }
 
+    /// Whether the source of this text opens with `[ ] ` or `[x] ` right
+    /// after its list marker. The parsed text alone cannot tell: `\\[x]`
+    /// and `**[x]**` read the same there and are not task markers.
+    private func startsWithTaskMarker(_ text: AttributedSubstring) -> Bool {
+        guard let position = text.runs.first?.markdownSourcePosition,
+              source.indices.contains(position.startLine - 1) else { return false }
+        let line = source[position.startLine - 1], at = position.startColumn - 1
+        guard at >= 1, at + 3 < line.count, line[at - 1] == UInt8(ascii: " ") || line[at - 1] == UInt8(ascii: "\t")
+        else { return false }
+        return line[at] == UInt8(ascii: "[") && " xX".utf8.contains(line[at + 1])
+            && line[at + 2] == UInt8(ascii: "]") && line[at + 3] == UInt8(ascii: " ")
+    }
+
     /// `[ ]` and `[x]` at the start of an item become a box instead of a bullet.
     private func taskBox(_ body: NSAttributedString, bullet: String, isFirst: Bool) -> (NSAttributedString, String) {
         guard isFirst else { return (body, bullet) }
@@ -181,16 +250,19 @@ private struct BlockWriter {
 
     // MARK: tables
 
-    private mutating func cell(_ text: AttributedSubstring, column: Int, parts: [PresentationIntent.IntentType]) {
+    private mutating func cell(_ text: AttributedSubstring, column: Int, parts: [PresentationIntent.IntentType],
+                               around: [NSTextBlock]) {
         guard let tableIntent = parts.first(where: { if case .table = $0.kind { return true }; return false }),
               case .table(let columns) = tableIntent.kind else { return }
         if table?.id != tableIntent.identity {
             closeTable()
             let grid = NSTextTable()
             grid.numberOfColumns = columns.count
-            grid.collapsesBorders = true
+            // Drawing collapsed borders, AppKit takes every enclosing block for a
+            // table cell and throws on any other kind.
+            grid.collapsesBorders = around.isEmpty
             grid.hidesEmptyCells = false
-            table = (tableIntent.identity, grid, columns)
+            table = (tableIntent.identity, grid, columns, around)
             row = -1
         }
         var rowIndex = 0
@@ -222,7 +294,7 @@ private struct BlockWriter {
         case .right: alignment = .right
         default: alignment = .natural
         }
-        let style = MarkdownStyle.paragraph(after: 0, alignment: alignment, blocks: [block])
+        let style = MarkdownStyle.paragraph(after: 0, alignment: alignment, blocks: table.around + [block])
         let font = row == 0 ? NSFont.boldSystemFont(ofSize: MarkdownStyle.bodySize) : MarkdownStyle.body
         if let text {
             out.append(inline(text, font: font, paragraph: style))
@@ -233,12 +305,12 @@ private struct BlockWriter {
     }
 
     private mutating func closeTable() {
-        guard table != nil else { return }
+        guard let around = table?.around else { return }
         fillRow()
         table = nil
-        // Space after the grid; an empty paragraph outside any block.
+        // Space after the grid; an empty paragraph outside the table.
         out.append(NSAttributedString(string: "\n", attributes: [
-            .font: NSFont.systemFont(ofSize: 6), .paragraphStyle: MarkdownStyle.paragraph(after: 0)
+            .font: NSFont.systemFont(ofSize: 6), .paragraphStyle: MarkdownStyle.paragraph(after: 0, blocks: around)
         ]))
     }
 
@@ -252,8 +324,9 @@ private struct BlockWriter {
         for run in text.runs {
             var s = String(text[run.range].characters)
             let intent = run.inlinePresentationIntent ?? []
-            if intent.contains(.lineBreak) { s = "\u{2028}" }      // new line, same paragraph
-            if intent.contains(.softBreak) { s = " " }
+            // Breaks that follow each other share a run: one for each.
+            if intent.contains(.lineBreak) { s = String(repeating: "\u{2028}", count: s.count) }   // new line, same paragraph
+            if intent.contains(.softBreak) { s = String(repeating: " ", count: s.count) }
 
             var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: paragraph]
             var traits: NSFontDescriptor.SymbolicTraits = []

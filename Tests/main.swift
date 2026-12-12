@@ -283,6 +283,9 @@ func brief(_ text: String) -> String {
     String(text.prefix(240)).replacingOccurrences(of: "\n", with: "\u{23CE}")
 }
 
+/// QLTEST_TIME_SCALE stretches every `within` limit, for a slower shared machine.
+let timeScale = max(1, Double(ProcessInfo.processInfo.environment["QLTEST_TIME_SCALE"] ?? "") ?? 1)
+
 func expectRendered(_ name: String, _ outcome: Outcome, contains: [String] = [], lacks: [String] = [],
                     within seconds: Double? = nil) {
     guard outcome.rendered else { return expect(name, false, outcome.summary) }
@@ -295,7 +298,7 @@ func expectRendered(_ name: String, _ outcome: Outcome, contains: [String] = [],
     }
     if let seconds {
         let took = outcome.renderSeconds ?? outcome.seconds
-        expect("\(name): within \(seconds) s", took <= seconds, "took \(String(format: "%.2f", took)) s")
+        expect("\(name): within \(seconds) s", took <= seconds * timeScale, "took \(String(format: "%.2f", took)) s")
     }
     if contains.isEmpty, lacks.isEmpty, seconds == nil { expect(name, true) }
 }
@@ -586,6 +589,182 @@ for wrong in ["", "not json", "[16]", "{\"fontSize\": \"16\"}", "{\"fontSize\": 
     expect("config \(wrong.isEmpty ? "that is empty" : wrong) gives the defaults", config(wrong) == PreviewConfig())
 }
 
+// MARK: - copied folder paths
+
+print("Copied folder paths")
+
+/// What a shell makes of the escaped path: one argument, or more.
+func shellArguments(_ escaped: String, shell path: String = "/bin/sh") -> [String] {
+    let shell = Process()
+    shell.executableURL = URL(fileURLWithPath: path)
+    shell.arguments = ["-c", "for a in " + escaped + "; do printf '%s\\0' \"$a\"; done"]
+    let pipe = Pipe()
+    shell.standardOutput = pipe
+    shell.standardError = FileHandle.nullDevice
+    do { try shell.run() } catch { return ["could not run \(path): \(error)"] }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    shell.waitUntilExit()
+    return String(decoding: data, as: UTF8.self).split(separator: "\0", omittingEmptySubsequences: false)
+        .dropLast().map(String.init)
+}
+expect("a plain path is copied as Terminal does", CopyPathControl.shellEscaped("/Users/me/My Files") == "/Users/me/My\\ Files")
+for path in ["/Users/me/My Files", "/tmp/it's (1) $HOME `x` *", "/tmp/x\npwd", "/tmp/x\r\npwd", "/tmp/a\tb\u{7F}'c'",
+             "/tmp/caf\u{E9} \u{1F600}", "/tmp/a \u{301}b", "/tmp/x;\u{200D}pwd", "/tmp/a'\u{200D}b c'\u{200D}",
+             "/tmp/*\u{FE0F}\u{20E3}", "/tmp/a`\u{301}", "/tmp/a>\u{200D}b", "/tmp/a'\u{301}\nb",
+             "/tmp/!x", "/tmp/~x", "/tmp/a\\b", "/tmp/$(pwd)", "/tmp/-x", "/tmp/x\rpwd", "/tmp/a\u{2028}b",
+             "/tmp/\u{1B}[31mred", "/tmp/a\u{85}b", "/tmp/{a,b}", "/tmp/#x", "/tmp/a\\\nb", "/tmp/a'\\''b"] {
+    for shell in ["/bin/sh", "/bin/zsh"] {
+        let arguments = shellArguments(CopyPathControl.shellEscaped(path), shell: shell)
+        expect("\(shell) reads \(path.debugDescription) back as one path", arguments == [path], arguments.debugDescription)
+    }
+}
+
+// MARK: - folder listing
+
+print("Folder listing")
+
+let crowded = scratch.appendingPathComponent("crowded", isDirectory: true)
+try? FileManager.default.createDirectory(at: crowded.appendingPathComponent("sub"), withIntermediateDirectories: true)
+for n in 0..<30 {
+    FileManager.default.createFile(atPath: crowded.appendingPathComponent("sub/\(n < 20 ? "." : "")f\(100 + n)").path,
+                                   contents: Data(count: 10))
+}
+FileManager.default.createFile(atPath: crowded.appendingPathComponent("top.txt").path, contents: Data(count: 7))
+if let listing = try? FolderListing.read(crowded, cap: 5) {
+    expect("a folder listing counts its items and files", listing.count == 2 && listing.size == 7, "\(listing.count) \(listing.size)")
+    var opened = listing
+    opened.items = listing.items.map { $0.isFolder ? $0.opened(cap: 5) : $0 }
+    let sub = opened.items.first { $0.name == "sub" }
+    expect("a long subfolder keeps a few items and counts them all",
+           sub?.children.count == 10 && sub?.childCount == 30 && sub?.visibleChildCount == 10 && sub?.size == 300,
+           "\(String(describing: sub?.children.map { $0.name })) \(String(describing: sub?.size))")
+    func names(_ rows: [FolderRow]) -> [String] {
+        rows.map {
+            switch $0 {
+            case .item(let item, let depth): return String(repeating: " ", count: depth) + item.name
+            case .more(let count, let depth): return String(repeating: " ", count: depth) + "+\(count)"
+            }
+        }
+    }
+    expect("a long subfolder shows its first visible items and how many more",
+           names(FolderRow.rows(opened, showHidden: false, cap: 5)) == ["sub", " f120", " f121", " f122", " f123", " f124", " +5", "top.txt"],
+           "\(names(FolderRow.rows(opened, showHidden: false, cap: 5)))")
+    expect("with hidden files on it shows the first of all items",
+           names(FolderRow.rows(opened, showHidden: true, cap: 5)) == ["sub", " .f100", " .f101", " .f102", " .f103", " .f104", " +25", "top.txt"],
+           "\(names(FolderRow.rows(opened, showHidden: true, cap: 5)))")
+    expect("a long folder is cut at the top level too",
+           names(FolderRow.rows(listing, showHidden: false, topCap: 1)) == ["sub", "+1"],
+           "\(names(FolderRow.rows(listing, showHidden: false, topCap: 1)))")
+    let stopped = StopFlag()
+    stopped.set()
+    expect("up to 100 subfolders list 200 items each", FolderListing.childCap(subfolders: 0) == 200 && FolderListing.childCap(subfolders: 100) == 200)
+    expect("more subfolders share the budget", FolderListing.childCap(subfolders: 1000) == 20 && FolderListing.childCap(subfolders: 1_000_000) == 1)
+    var shared = opened
+    shared.childCap = 5
+    expect("rows follow the cap the subfolders were opened with",
+           names(FolderRow.rows(shared, showHidden: true)) == names(FolderRow.rows(opened, showHidden: true, cap: 5)))
+    expect("a stopped read leaves the subfolder unread", listing.items.first { $0.isFolder }?.opened(stop: stopped).children.isEmpty == true)
+} else {
+    expect("a folder can be listed", false)
+}
+
+/// What `FolderListing.read` should give, the plain way: sort everything,
+/// then keep the first `cap` of all and the first `cap` of the visible.
+func referenceListing(_ url: URL, cap: Int) -> (names: [String], all: [String], visible: [String], size: Int64) {
+    let entries = ((try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? [])
+        .filter { $0.lastPathComponent != ".DS_Store" }
+        .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    var names: [String] = [], all: [String] = [], visible: [String] = [], size: Int64 = 0
+    for entry in entries {
+        let v = try? entry.resourceValues(forKeys: [.isHiddenKey, .isDirectoryKey, .fileSizeKey])
+        let name = entry.lastPathComponent
+        all.append(name)
+        if v?.isHidden != true { visible.append(name) }
+        if v?.isDirectory != true { size += Int64(v?.fileSize ?? 0) }
+        if all.count <= cap || (v?.isHidden != true && visible.count <= cap) { names.append(name) }
+    }
+    return (names, all, visible, size)
+}
+
+let many = scratch.appendingPathComponent("many", isDirectory: true)
+for dir in ["dir1", "dir12", ".dir3"] {
+    try? FileManager.default.createDirectory(at: many.appendingPathComponent(dir), withIntermediateDirectories: true)
+    FileManager.default.createFile(atPath: many.appendingPathComponent("\(dir)/inside").path, contents: Data(count: 99))
+}
+for n in [7, 31, 2, 40, 11, 1, 25, 10, 3, 19, 36, 5, 22, 14, 9, 28, 33, 17, 4, 38, 12, 6, 26, 20, 8, 35, 15, 30, 13, 24] {
+    FileManager.default.createFile(atPath: many.appendingPathComponent("file\(n)").path, contents: Data(count: n))
+    if n % 3 == 0 {
+        var flagged = many.appendingPathComponent("file\(n)x")
+        FileManager.default.createFile(atPath: flagged.path, contents: Data(count: 1000))
+        var values = URLResourceValues()
+        values.isHidden = true
+        try? flagged.setResourceValues(values)
+    }
+    if n % 4 == 0 { FileManager.default.createFile(atPath: many.appendingPathComponent(".dot\(n)").path, contents: Data(count: 100)) }
+}
+FileManager.default.createFile(atPath: many.appendingPathComponent(".DS_Store").path, contents: Data(count: 5000))
+let everything = referenceListing(many, cap: .max)
+expect("the listing fixture has hidden items among the visible ones",
+       everything.all.count == 50 && everything.visible.count == 32 && everything.all.first != everything.visible.first,
+       "\(everything.all.count) \(everything.visible.count)")
+for cap in [0, 1, 2, 3, 5, 8, 13, 32, 50, 1000, .max] {
+    let expected = referenceListing(many, cap: cap)
+    guard let listing = try? FolderListing.read(many, cap: cap) else {
+        expect("a folder can be listed with cap \(cap)", false)
+        continue
+    }
+    expect("cap \(cap): keeps the first of all items and of the visible ones, by name",
+           listing.items.map(\.name) == expected.names, "\(listing.items.map(\.name)) != \(expected.names)")
+    expect("cap \(cap): counts and sizes everything but .DS_Store",
+           listing.count == expected.all.count && listing.visibleCount == expected.visible.count && listing.size == expected.size,
+           "\(listing.count) \(listing.visibleCount) \(listing.size), expected \(expected.all.count) \(expected.visible.count) \(expected.size)")
+    for showHidden in [false, true] {
+        let shown = showHidden ? expected.all : expected.visible
+        let rows = FolderRow.rows(listing, showHidden: showHidden, topCap: cap).map { row -> String in
+            switch row {
+            case .item(let item, _): return item.name
+            case .more(let count, _): return "+\(count)"
+            }
+        }
+        let expectedRows = Array(shown.prefix(cap)) + (shown.count > cap ? ["+\(shown.count - cap)"] : [])
+        expect("cap \(cap), hidden files \(showHidden ? "on" : "off"): lists the first items and how many more",
+               rows == expectedRows, "\(rows) != \(expectedRows)")
+    }
+}
+
+let stopped = StopFlag()
+stopped.set()
+for cap in [0, 5] {
+    do {
+        _ = try FolderListing.read(many, cap: cap, stop: stopped)
+        expect("a stopped read with cap \(cap) throws", false)
+    } catch {
+        expect("a stopped read with cap \(cap) throws CancellationError", error is CancellationError, "\(error)")
+    }
+}
+
+let missing = scratch.appendingPathComponent("no such folder", isDirectory: true)
+expect("a folder that is not there throws", (try? FolderListing.read(missing, cap: 5)) == nil)
+let locked = scratch.appendingPathComponent("locked", isDirectory: true)
+try? FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+FileManager.default.createFile(atPath: locked.appendingPathComponent("secret").path, contents: Data(count: 1))
+try? FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+expect("an unreadable folder throws", (try? FolderListing.read(locked, cap: 5)) == nil)
+let lockedRow = FolderItem(url: locked).opened()
+expect("an unreadable subfolder keeps its row and says why", lockedRow.problem != nil && lockedRow.children.isEmpty,
+       String(describing: lockedRow.problem))
+try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+
+let huge = scratch.appendingPathComponent("huge", isDirectory: true)
+try? FileManager.default.createDirectory(at: huge, withIntermediateDirectories: true)
+for n in 0..<300 {
+    let file = huge.appendingPathComponent("sparse\(n)")
+    FileManager.default.createFile(atPath: file.path, contents: nil)
+    try? FileHandle(forWritingTo: file).truncate(atOffset: (1 << 55) - 1)
+}
+expect("sizes past Int64.max stop at Int64.max", (try? FolderListing.read(huge, cap: 5))?.size == .max,
+       String(describing: (try? FolderListing.read(huge, cap: 5))?.size))
+
 // MARK: - declared extensions
 
 print("Declared extensions")
@@ -771,6 +950,117 @@ let bundle = String(repeating: statement, count: 5_000_000 / statement.count)
 expectRendered("5 MB of JavaScript on one line", render(.dotfile, fixture("bundle.cjs", bundle)),
                contains: ["function a", "minified, line breaks added", "truncated", "return b+c*2;\n"],
                lacks: ["more characters"], within: 1.5)
+expectRendered("JavaScript on one line, two statements past the line limit",
+               render(.dotfile, fixture("limit.cjs", String(repeating: "x();", count: 5002))),
+               contains: ["minified, line breaks added", "truncated"])
+expectRendered("JavaScript on one line, exactly at the line limit",
+               render(.dotfile, fixture("atlimit.cjs", String(repeating: "x();", count: 5000))),
+               contains: ["minified, line breaks added"], lacks: ["truncated"])
+expectRendered("minified JavaScript with a regex after a condition",
+               render(.dotfile, fixture("regex.cjs", "if(x)/a{1,3}/.test(y);while(z)/b{2}/.exec(y);var q=(a+b)/c;{d=1}"
+                                        + String(repeating: "f(1);", count: 1100))),
+               contains: ["if(x)/a{1,3}/.test(y);\n", "while(z)/b{2}/.exec(y);\n", "var q=(a+b)/c;\n", "  d=1\n"])
+expectRendered("minified JavaScript with a template inside a template",
+               render(.dotfile, fixture("nested.cjs", "const s=`${`a}b`}x;{tail}`;const t=`${'}'}y;{z}`;"
+                                        + String(repeating: "f(1);", count: 1100))),
+               contains: ["const s=`${`a}b`}x;{tail}`;\n", "const t=`${'}'}y;{z}`;\n"])
+expectRendered("minified JavaScript with templates nested very deep",
+               render(.dotfile, fixture("deep.cjs", String(repeating: "`${", count: 200_000) + ";f(1);")),
+               contains: ["minified"], within: 2.5)
+expectRendered("JSX on one long line keeps its text as it is",
+               render(.dotfile, fixture("long.jsx", "const a=<div>before;after</div>;" + String(repeating: "f(1);", count: 1100))),
+               contains: ["<div>before;after</div>;f(1);"], lacks: ["line breaks added"])
+expectRendered("minified JavaScript with a comment inside a template",
+               render(.dotfile, fixture("commented.cjs", "const u=`${/*`*/1}v;{w}`;" + String(repeating: "f(1);", count: 1100))),
+               contains: ["const u=`${/*`*/1}v;{w}`;\n"])
+expectRendered("JavaScript full of slashes that never close",
+               render(.dotfile, fixture("slashes.cjs", String(repeating: "(/[", count: 80_000))),
+               contains: ["(/[(/["], within: 2)
+let calls = String(repeating: "f(1);", count: 1100)
+expectRendered("minified JavaScript with a regex after a comment",
+               render(.dotfile, fixture("banner.cjs", "// banner\n/a{1,3}/.test(\"aaa\");x=1;/*c*/\n/b{2}/.exec(y);" + calls)),
+               contains: ["/a{1,3}/.test(\"aaa\");\n", "/b{2}/.exec(y);\n"])
+expectRendered("minified JavaScript with a division after a postfix ++",
+               render(.dotfile, fixture("postfix.cjs", "let i=4,n=2;const q=i++/n;const r=/a{1,3}/;" + calls)),
+               contains: ["const q=i++/n;\n", "const r=/a{1,3}/;\n"])
+expectRendered("minified JavaScript with a slash after a property, keyword, spread or division",
+               render(.dotfile, fixture("slash.cjs", "x=a.return/2;y=/a{1,3}/;z=a instanceof/b{2}/;w=[.../c{2}/.source];"
+                                        + "v=a/ /d{2}/.source.length;" + calls)),
+               contains: ["y=/a{1,3}/;\n", "z=a instanceof/b{2}/;\n", "w=[.../c{2}/.source];\n", "v=a/ /d{2}/.source.length;\n"])
+expectRendered("minified JavaScript with a regex or line comment inside a template",
+               render(.dotfile, fixture("interpolated.cjs", "const v=`${f(/[}`]/)};{c}`;const w=`${a//`\n};{b}`;" + calls)),
+               contains: ["const v=`${f(/[}`]/)};{c}`;\n", "const w=`${a//`\n", " };{b}`;\n"])
+expectRendered("minified JavaScript with Unicode line separators",
+               render(.dotfile, fixture("separators.cjs", "a();\u{2028}/a{1,3}/.test(b);x=1;//c\u{2028}y=`a\nb;{c}`;" + calls)),
+               contains: ["/a{1,3}/.test(b);\n", "y=`a\n", " b;{c}`;\n"])
+expectRendered("minified JavaScript with a hashbang and HTML-like comments",
+               render(.dotfile, fixture("html.cjs", "#!/usr/bin/env node --title=a;b\nx=1;<!-- a;{b}\ny=2\n--> c;{d}\n" + calls)),
+               contains: ["#!/usr/bin/env node --title=a;b\n", "<!-- a;{b}\n", "--> c;{d}\n"])
+let undecided: [String] = [
+    "const q={}/2;const r=/a{1,3}/;",
+    "const n=function(){}/2;const m=/c{3}/;",
+    "const l=async function(){}/2;const k=/e{5}/;",
+    "if(a){b()}/d{4}/.test(c);",
+    "function f(){const s=`${{}/2}`;1/2}const t=`a;b`;",
+    "export default function(){}/a{1,3}/.test(\"aaa\");",
+    "const q=a?b:{}/2;const r=/a{1,3}/;",
+    "const o={function:0};if(true){1}/a{1,3}/.test(\"aaa\");",
+    "const q=class{}/2;const r=/a{1,3}/;",
+    "async function f(){await /a{1,3}/.test(x)}",
+    "function*g(){yield/2/1;const r=/a{1,3}/}",
+    "for(const x of /a{1,3}/.exec(\"aaa\"))f(x);",
+    "async function f(){for await(const x of /a{1,3}/.exec(\"aaa\"))f(x)}",
+    "var await=4;const q=await++/2;const r=/a{1,3}/;",
+    "var x\n/a{1,3}/.test(\"aaa\");",
+    "import \"fs\"\n/a{1,3}/.test(\"aaa\");",
+    "let y=1\n/2/1;const r=/a{1,3}/;",
+    "var yield=4;const q=yield--/2;const r=/a{1,3}/;",
+]
+for (n, code) in undecided.enumerated() {
+    let shown = render(.dotfile, fixture("undecided\(n).mjs", "first();" + code + calls))
+    expectRendered("minified JavaScript is reflowed up to an undecided slash: \(code)", shown, contains: ["first();\n"])
+    expectRendered("minified JavaScript is left as written from an undecided slash on: \(code)", shown,
+                   contains: [String(code.suffix(14)) + "f(1);f(1);"])
+}
+expectRendered("minified JavaScript with a regex on the line after a labeled break or continue",
+               render(.dotfile, fixture("label.cjs", "outer:for(;;){if(a)break outer\n/a{1,3}/.test(\"aaa\");if(b)continue outer\n/b{2}/.test(b);x=1}" + calls)),
+               contains: ["/a{1,3}/.test(\"aaa\");\n", "/b{2}/.test(b);\n"])
+expectRendered("minified JavaScript with a division after a brace and no regex end on the line",
+               render(.dotfile, fixture("divided.cjs", "const q={}/2;g();\n" + calls)),
+               contains: ["const q={}/2;\n", "g();\n", "f(1);\n"])
+let longComment: String = "/*" + String(repeating: "c", count: 6000) + "*/"
+let blankLines: String = String(repeating: "{", count: 1000) + longComment + String(repeating: "\n", count: 1_000_000)
+    + "x();" + String(repeating: "}", count: 1000)
+expectRendered("JavaScript with deep nesting and a million blank lines",
+               render(.dotfile, fixture("blank.cjs", blankLines)),
+               contains: ["x();"], within: 2)
+expectRendered("minified JavaScript with a regex on the line after debugger, break or continue",
+               render(.dotfile, fixture("asi.cjs", "debugger\n/a{1,3}/.test(\"aaa\");for(;;){if(a)break\n/b{2}/.test(b);if(c)continue\n/c{3}/.test(c)}" + calls)),
+               contains: ["/a{1,3}/.test(\"aaa\");\n", "/b{2}/.test(b);\n", "/c{3}/.test(c)\n"])
+expect("JavaScript with short lines ended by a separator is not minified",
+       !CodeReflow.isMinified(String(repeating: "f(1);\u{2028}", count: 2000)) && CodeReflow.isMinified(String(repeating: "f(1);", count: 2000)))
+let nested: String = String(repeating: "{", count: 4999) + "0;" + String(repeating: "}", count: 4999)
+let nestedShown = render(.dotfile, fixture("nested.cjs", nested))
+expectRendered("minified JavaScript nested thousands deep still shows its code", nestedShown, contains: ["0;"], within: 1)
+expect("minified JavaScript nested thousands deep stays small", nestedShown.output.utf8.count < 1_000_000, "\(nestedShown.output.utf8.count)")
+expectRendered("minified JavaScript with an escaped name",
+               render(.dotfile, fixture("escaped.cjs", "var \\u{61}bc=1;" + calls)),
+               contains: ["var \\u{61}bc=1;\n"])
+expectRendered("minified JavaScript with a megabyte of numbers and no statement end",
+               render(.dotfile, fixture("numbers.cjs", "var d=[" + String(repeating: "1,", count: 500_000) + "1];")),
+               contains: ["var d=[1,1,", "more characters"], within: 1.5)
+let utf16SQL: [UInt8] = [0xFF, 0xFE] + "SELECT 1;\n".utf16.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] }
+expectRendered("SQL in UTF-16", render(.dotfile, fixture("export.sql", utf16SQL)), contains: ["SELECT 1;", "UTF-16"])
+expectRendered("SQL in Latin-1", render(.dotfile, fixture("latin1.sql", Array("SELECT 'caf".utf8) + [0xE9] + Array("';\n".utf8))),
+               contains: ["caf\u{E9}", "Latin-1"])
+let pythonComment = render(.dotfile, fixture("comment.py", "x = 1# one\ny = \"a#b\"\n"))
+expectRun("Python, a comment right after an expression is a comment", pythonComment, "[comment] # one")
+expectRun("Python, a hash in a string stays in the string", pythonComment, "[string] \"a#b\"")
+let phpAttribute = render(.dotfile, fixture("attribute.php", "<?php\n#[Route(\u{27}/users\u{27})]\n# a comment\nfunction f() {}\n"))
+expectRun("PHP, a string inside an attribute is a string", phpAttribute, "[string] \u{27}/users\u{27}")
+expectRun("PHP, a hash comment is still a comment", phpAttribute, "[comment] # a comment")
+expectRendered("PHP in Latin-1", render(.dotfile, fixture("latin1.php", Array("<?php echo 'caf".utf8) + [0xE9] + Array("';\n".utf8))),
+               contains: ["caf\u{E9}", "Latin-1"])
 expectRendered("5 MB of Go on one line", render(.dotfile, fixture("bundle.go", bundle)),
                contains: ["function a", "more characters"], lacks: ["line breaks added"], within: 1.5)
 let manyLines = String(repeating: String(repeating: statement, count: 20) + "\n", count: 4000)
@@ -817,6 +1107,8 @@ let markdownSource = render(.markdownSource, markdownFile)
 expectRendered("Markdown source", markdownSource, contains: ["# Head", "**bold**", "```swift"])
 expectRun("Markdown source, heading", markdownSource, "[key*]  Head")
 expectRun("Markdown source, comment in a fence", markdownSource, "[comment] // note")
+expectRun("Markdown source, indented task list in a quote",
+          render(.markdownSource, fixture("quoted-task.md", ">   - [ ] nested task\n")), "[literal] - [ ] ")
 expectRendered("Markdown with a byte order mark and CRLF line ends",
                render(.markdown, fixture("bom.md", bom + Array("# Head\r\n\r\ntext\r\n".utf8))),
                contains: ["Head", "text"], lacks: ["\r", "\u{FEFF}", "#"])
@@ -851,6 +1143,43 @@ let codeSpans = render(.markdownSource, fixture("spans.md", "a ``b ` c`` d ```e`
 expectRun("Markdown source, code span closed by a run of the same length", codeSpans, "[string] ``b ` c``")
 expectRendered("Markdown source, backticks without a run of the same length stay plain", codeSpans,
                contains: [" d ```e`` f"])
+let commentedFence = render(.markdownSource, fixture("commented-fence.md", "<!--\n~~~swift\n-->\n# After\n"))
+expectRun("Markdown source, a fence opener inside an HTML comment stays comment", commentedFence, "[comment] ~~~swift")
+expectRun("Markdown source, a heading after such a comment is a heading again", commentedFence, "[key*]  After")
+let commentedBlocks = render(.markdownSource, fixture("commented-blocks.md", "<!--\n---\n- item\n> quote\n# no\n--> text\n"))
+for line in ["---", "- item", "> quote", "# no", "-->"] {
+    expectRun("Markdown source, \(line) inside an HTML comment is comment", commentedBlocks, "[comment] " + line)
+}
+expect("Markdown keeps two hard breaks in a row",
+       (try? MarkdownRenderer.render(url: fixture("breaks.md", "a\\\n\\\nb\n")))?.string.contains("a\u{2028}\u{2028}b") == true)
+if let tasks = try? MarkdownRenderer.render(url: fixture("tasks.md", "- [x] done\n- \\[x] escaped\n- **[x]** bold\n- *[ ] slanted*\n> 1. [ ] quoted\n")).string {
+    expect("Markdown task markers become boxes", tasks.contains("\u{2611}\tdone") && tasks.contains("\u{2610}\tquoted"), tasks)
+    expect("Markdown keeps an escaped or emphasized [x] as text",
+           tasks.contains("[x] escaped") && tasks.contains("[x] bold") && tasks.contains("[ ] slanted"), tasks)
+}
+let longMarkdown = fixture("long.md", "first\n\nsecond\n\nthird\n")
+expect("Markdown cut at its byte limit ends in the remainder note",
+       (try? MarkdownRenderer.render(url: longMarkdown, maxBytes: 10))?.string.hasSuffix("remainder not shown\n") == true)
+expect("Markdown read whole has no remainder note",
+       (try? MarkdownRenderer.render(url: longMarkdown))?.string.contains("remainder not shown") == false)
+let itemFence = render(.markdownSource, fixture("item-fence.md", "- ```swift\n  let a = 1\n  ```\n# After\n\n> ~~~\n> quoted\n> ~~~\n## Then\n\n~~~\n> ~~~\nstill code\n~~~\n"))
+expectRun("Markdown source, a fence on a list item\u{27}s first line has its language", itemFence, "[tag] swift")
+expectRun("Markdown source, a heading after a fence in a list item is a heading", itemFence, "[key*]  After")
+expectRun("Markdown source, a fence in a quote closes at its quoted closer", itemFence, "[key*]  Then")
+expectRun("Markdown source, a quoted closer does not close a fence outside a quote", itemFence, "[string] still code")
+let sameAsPreview = render(.markdownSource, fixture("code-lines.md", "    ~~~\n    indented\n\n# One\n\n> ~~~\n> > ~~~\n> quoted\n> ~~~\n\n# Two\n\n1. item\n\n   ```\n   in item\n   ```\n# Three\n\n```\nunclosed\n# code\n"))
+for title in ["One", "Two", "Three"] {
+    expectRun("Markdown source, heading \(title) after a code block is a heading", sameAsPreview, "[key*]  " + title)
+}
+expectRun("Markdown source, a fence indented four columns is an indented code block", sameAsPreview, "[string]     ~~~")
+expectRun("Markdown source, a deeper quoted fence line is code in a quoted fence", sameAsPreview, "[string] > > ~~~")
+expectRun("Markdown source, an unclosed fence is code to the end", sameAsPreview, "[string] # code")
+let openingRule = render(.markdownSource, fixture("opening-rule.md", "---\n# Title\nkey: value\n"))
+expectRun("Markdown source, a first-line rule with no closing line is not front matter", openingRule, "[key*]  Title")
+let codeSpanLine = render(.markdownSource, fixture("code-span-line.md", "```hello```\n# After\n\n~~~a`b\ncode\n~~~\n"))
+expectRun("Markdown source, a backtick run with backticks after it is a code span", codeSpanLine, "[string] ```hello```")
+expectRun("Markdown source, a heading after such a code span is a heading", codeSpanLine, "[key*]  After")
+expectRun("Markdown source, a tilde fence may have a backtick in its tag", codeSpanLine, "[string] code")
 let fences = render(.markdownSource, fixture("fences.md","```swift  \nlet a = 1\n```\n\n  ~~~ python \t\npass\n  ~~~\n"))
 expectRendered("Markdown source keeps a fence header as written", fences,
                contains: ["```swift  \n", "  ~~~ python \t\n"], lacks: ["swswift"])
@@ -881,6 +1210,121 @@ if let shown = try? MarkdownRenderer.render(url: linksFile) {
            "\(blocks(of: "Quoted").count) blocks")
 } else {
     expect("Markdown with links renders", false)
+}
+let nestedQuotes = fixture("nested-quotes.md", "> outer\n>\n> > inner\n> >\n> > > deepest\n>\n> back\n")
+if let shown = try? MarkdownRenderer.render(url: nestedQuotes) {
+    let whole = shown.string as NSString
+    func blocks(of word: String) -> [NSTextBlock] {
+        let range = whole.range(of: word)
+        guard range.location != NSNotFound else { return [] }
+        return (shown.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle)?.textBlocks ?? []
+    }
+    let depths = ["outer", "inner", "deepest", "back"].map { blocks(of: $0).count }
+    expect("Markdown nested quotes keep one block per level", depths == [1, 2, 3, 1], "\(depths)")
+    expect("Markdown nested quote sits inside the outer quote's block",
+           blocks(of: "outer").first != nil
+               && blocks(of: "inner").first === blocks(of: "outer").first
+               && blocks(of: "deepest").first === blocks(of: "outer").first
+               && blocks(of: "deepest").dropFirst().first === blocks(of: "inner").last
+               && blocks(of: "back").first === blocks(of: "outer").first)
+} else {
+    expect("Markdown with nested quotes renders", false)
+}
+/// Lays the text out and draws it, as the preview does. AppKit throws while
+/// drawing a table it cannot place, which ends the run.
+func drawnHeight(_ text: NSAttributedString) -> CGFloat {
+    let storage = NSTextStorage(attributedString: text)
+    let layout = MarkdownLayoutManager()
+    storage.addLayoutManager(layout)
+    let container = NSTextContainer(size: NSSize(width: 600, height: CGFloat.greatestFiniteMagnitude))
+    layout.addTextContainer(container)
+    let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 800), textContainer: container)
+    layout.ensureLayout(for: container)
+    if let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+    }
+    return layout.usedRect(for: container).height
+}
+
+let quotedBlocks = fixture("quoted-blocks.md",
+                           "> before\n>\n> ---\n>\n> | a | b |\n> |---|---|\n> | 1 | 2 |\n>\n> after\n")
+if let shown = try? MarkdownRenderer.render(url: quotedBlocks) {
+    let whole = shown.string as NSString
+    let from = whole.range(of: "before").location, to = NSMaxRange(whole.range(of: "after"))
+    var outside: [String] = []
+    var tableCells = 0
+    if from != NSNotFound, to > from {
+        let quote = (shown.attribute(.paragraphStyle, at: from, effectiveRange: nil) as? NSParagraphStyle)?.textBlocks.first
+        shown.enumerateAttribute(.paragraphStyle, in: NSRange(location: from, length: to - from)) { value, range, _ in
+            let blocks = (value as? NSParagraphStyle)?.textBlocks ?? []
+            if quote == nil || blocks.first !== quote { outside.append(whole.substring(with: range)) }
+            if blocks.last is NSTextTableBlock { tableCells += 1 }
+        }
+    } else {
+        outside = ["text not found"]
+    }
+    expect("Markdown rule and table in a quote stay in the quote's block", outside.isEmpty, "\(outside)")
+    expect("Markdown table in a quote keeps its cells", tableCells == 4, "\(tableCells) cells")
+
+    expect("Markdown table in a quote can be drawn", drawnHeight(shown) > 0)
+} else {
+    expect("Markdown with a quoted rule and table renders", false)
+}
+let itemBlocks = fixture("item-blocks.md", "- | a | b |\n  |---|---|\n  | 1 | 2 |\n- item\n\n  ```\n  code\n  ```\n\n  ---\n\n  - deep\n\n    | c | d |\n    |---|---|\n    | 3 | 4 |\n\n> - quoted\n>\n>   | e | f |\n>   |---|---|\n>   | 5 | 6 |\n")
+if let shown = try? MarkdownRenderer.render(url: itemBlocks) {
+    let whole = shown.string as NSString
+    func leftMargins(at location: Int) -> [CGFloat] {
+        guard location != NSNotFound, location < whole.length else { return [] }
+        let blocks = (shown.attribute(.paragraphStyle, at: location, effectiveRange: nil) as? NSParagraphStyle)?.textBlocks ?? []
+        return blocks.map { $0.width(for: .margin, edge: .minX) }.filter { $0 > 0 }
+    }
+    expect("Markdown table that opens a list item keeps the marker",
+           shown.string.contains("\u{2022}\t\na\n"), String(reflecting: String(shown.string.prefix(60))))
+    let rule = whole.range(of: "\n\n", options: [], range: NSRange(location: whole.range(of: "code").location, length: 8))
+    let margins = [
+        leftMargins(at: whole.range(of: "a\n").location),
+        leftMargins(at: whole.range(of: "code").location),
+        rule.location == NSNotFound ? [] : leftMargins(at: rule.location + 1),
+        leftMargins(at: whole.range(of: "c\n").location),
+        leftMargins(at: whole.range(of: "e\n").location)
+    ]
+    expect("Markdown table, code and rule in a list item are indented to the item's text",
+           margins == [[24], [24], [24], [48], [24]], "\(margins)")
+    expect("Markdown blocks in list items can be drawn", drawnHeight(shown) > 0)
+} else {
+    expect("Markdown with blocks in list items renders", false)
+}
+let quoteOrder = fixture("quote-order.md", "- > inner\n\n> - outer\n\n1. first\n\n   > second\n   >\n   > - third\n")
+if let shown = try? MarkdownRenderer.render(url: quoteOrder) {
+    let whole = shown.string as NSString
+    func quoteMargins(at location: Int) -> [CGFloat] {
+        guard location != NSNotFound, location < whole.length else { return [-1] }
+        let blocks = (shown.attribute(.paragraphStyle, at: location, effectiveRange: nil) as? NSParagraphStyle)?.textBlocks ?? []
+        return blocks.filter { $0 is MarkdownBlock }.map { $0.width(for: .margin, edge: .minX) }
+    }
+    let margins = [
+        quoteMargins(at: whole.range(of: "\u{2022}").location),
+        quoteMargins(at: whole.range(of: "inner").location),
+        quoteMargins(at: whole.range(of: "outer").location - 1),
+        quoteMargins(at: whole.range(of: "outer").location),
+        quoteMargins(at: whole.range(of: "1.").location),
+        quoteMargins(at: whole.range(of: "second").location),
+        quoteMargins(at: whole.range(of: "third").location)
+    ]
+    expect("Markdown quote in a list item starts at the item's text, quote around a list holds the marker",
+           margins == [[], [24], [0], [0], [], [24], [24]], "\(margins) \(String(reflecting: shown.string))")
+    expect("Markdown quotes in list items can be drawn", drawnHeight(shown) > 0)
+} else {
+    expect("Markdown with quotes in list items renders", false)
+}
+let leadingSublist = fixture("leading-sublist.md", "1. - child\n2. sibling\n\n- 1. > deep\n\n* * * x\n")
+if let shown = try? MarkdownRenderer.render(url: leadingSublist) {
+    let lines = shown.string.split(separator: "\n").dropFirst().map { $0.replacingOccurrences(of: "\t", with: " ") }
+    expect("Markdown list item that opens with a sublist keeps its own marker",
+           lines == ["1. ", "\u{25E6} child", "2. sibling", "\u{2022} ", "1. ", "deep", "\u{2022} ", "\u{25E6} ", "\u{25AA} x"], "\(lines)")
+    expect("Markdown list items that open with a sublist can be drawn", drawnHeight(shown) > 0)
+} else {
+    expect("Markdown with a leading sublist renders", false)
 }
 expect("Markdown with a NUL byte is not text", render(.markdown, fixture("nul.md", [0x23, 0x20, 0x00, 0x41])).threw)
 

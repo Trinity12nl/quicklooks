@@ -58,6 +58,11 @@ can also turn any of them off individually.
 ./build-quicklooks.sh --uninstall    # remove it again
 ```
 
+Each [release](https://github.com/y-a-v-a/quicklooks/releases) also has the
+built app as a zip and a disk image. They are not notarized yet, so macOS
+blocks them when they are opened from a download. Until they are, building from
+source as above is the way to install.
+
 Sample files with the awkward cases live in `samples/`. `Tests/run.sh` renders
 every one of them and compares the result with a recorded copy; see
 [Tests](#tests).
@@ -247,7 +252,11 @@ BuildKit heredocs (`RUN <<EOF`), whose bodies are literal, and the
 strings highlighted. Python, SQL, PHP and JavaScript also get their keywords.
 Minified JavaScript, with a line over 5,000 characters, gets line breaks after
 `;`, `{` and `}` first, like minified XML, with strings, comments and regex
-literals left whole; the header says so.
+literals left whole; the header says so. Where only a parser could tell a regex
+from a division (a slash after `}`, `await`, `yield` or a `for` header's `of`, or at the start of a line, with another slash
+further on the line), nothing is guessed: the rest is shown as it is. A `.jsx` file is left as it is, since
+a line break inside JSX text would change that text. JSX in a `.js` file is
+not recognized: a minifier compiles it away first, so a minified file has none.
 
 **Property lists** are XML, so they are highlighted like markup, with the text
 inside `<key>`, `<string>`, `<integer>`, `<real>` and `<date>` coloured by
@@ -335,10 +344,13 @@ tag. Every file opens in Preview.
 **Folders** are shown like Finder's list view: icon, name and totals on top,
 Name, Date Modified, Size and Kind below, the path at the bottom. Each
 subfolder is shown open one level deep and no further; its size is the sum of
-the files directly in it, folders below that show "--". The folder itself is
+the files directly in it, folders below that show "--", and so does an app
+or other package: its size would take reading everything inside it. The folder itself is
 read before the panel opens, its subfolders in the background, so a folder
 whose files iCloud has offloaded still opens at once. A subfolder with more
-than 200 items lists the first 200. "Show hidden files" adds dotfiles, dimmed;
+than 200 items lists the first 200, and the folder itself its first 5,000; a
+last row says how many more there are. A folder with more than 100 subfolders
+lists fewer of each, 20,000 between them, so the list stays bounded. "Show hidden files" adds dotfiles, dimmed;
 `.DS_Store` never shows. Clicking a folder in the path copies its path,
 escaped for the shell (`My\ Files`), as dropping it on Terminal does.
 Buttons act on mouse down: Quick Look hands an extension a click's mouse up
@@ -366,7 +378,8 @@ The runner compiles the renderers without the view code and renders each file
 in a child process, so a renderer that traps fails one test, not the run.
 The child runs with a fixed locale and time zone. A wrong option, or an
 iteration count below 1, stops the run with exit status 64 before anything is
-rendered.
+rendered. `QLTEST_TIME_SCALE=3` triples the time limits of the timed checks;
+the workflows set it, because a shared runner is slower than a Mac on a desk.
 
 - **Samples.** Each file in `samples/` is rendered and compared with
   `Tests/golden/<name>.txt`, which records the text and the color of every run.
@@ -387,6 +400,85 @@ rendered.
 
 The view controllers and the plists are not covered. Check those by installing
 and pressing space on the samples.
+
+## Versioning
+
+The project follows [Semantic Versioning](https://semver.org). The version
+lives in the `VERSION` file, and the build writes it into the `Info.plist` of
+the app and of every extension. `./build-quicklooks.sh --version` prints it.
+
+While the version is below 1.0.0, a minor bump (0.1.0 → 0.2.0) may change
+behavior, such as which file types are claimed or how the config file is read.
+A patch bump (0.1.0 → 0.1.1) only fixes bugs.
+
+To release, change `VERSION`, commit, and tag the commit with the same number
+prefixed with `v`. Pushing the tag publishes the release; see
+[Releases](#releases).
+
+```sh
+echo 0.2.0 > VERSION
+git commit -am "Release 0.2.0"
+git tag -a v0.2.0 -m "v0.2.0"
+git push origin main v0.2.0
+```
+
+A pre-release such as `0.2.0-rc.1` is accepted in `VERSION`. macOS allows
+only three numbers in a bundle version, so the plists then say `0.2.0`.
+
+## Releases
+
+Two GitHub Actions workflows build the app on a macOS runner:
+
+- **Build** (`.github/workflows/build.yml`) runs on every push to `main` and
+  on every pull request. It runs the tests, builds a universal app for Apple
+  silicon and Intel, packs it, and keeps the packages as a workflow artifact
+  for 14 days.
+- **Release** (`.github/workflows/release.yml`) runs when a tag `vX.Y.Z` is
+  pushed. It stops if the tag differs from `VERSION`. Otherwise it does the
+  same build and publishes a GitHub release with `DevQuickLook-X.Y.Z.zip`,
+  `DevQuickLook-X.Y.Z.dmg` and `SHA256SUMS.txt`. A tag with a pre-release
+  part, such as `v0.2.0-rc.1`, becomes a pre-release. Started by hand from the
+  Actions tab, or by a pull request that changes this workflow or `scripts/`,
+  it builds the packages without publishing.
+
+The same steps work on a Mac:
+
+```sh
+ARCHS="arm64 x86_64" ./build-quicklooks.sh --build-only
+scripts/package.sh                 # writes build/dist
+```
+
+### Signing and notarization
+
+Without credentials the app gets an ad-hoc signature, and the release notes say
+it is not notarized. The Release workflow signs and notarizes once these
+repository secrets exist (Settings → Secrets and variables → Actions):
+
+| Secret | Holds |
+| --- | --- |
+| `MACOS_CERTIFICATE_P12` | A *Developer ID Application* certificate with its private key, exported from Keychain Access as `.p12`, then `base64 -i certificate.p12` |
+| `MACOS_CERTIFICATE_PASSWORD` | The password given at that export |
+| `NOTARY_KEY_P8` | The contents of an App Store Connect API key file, `AuthKey_XXXXXXXXXX.p8` |
+| `NOTARY_KEY_ID` | The key ID of that API key |
+| `NOTARY_ISSUER_ID` | The issuer ID shown above the key list |
+
+Both need a paid Apple Developer Program membership. With the two certificate
+secrets the build signs with the certificate, the hardened runtime and a
+timestamp. With the three notary secrets as well, `scripts/notarize.sh` sends
+the app to Apple, waits for the verdict, and staples the ticket to the app
+before it is packed.
+
+By hand:
+
+```sh
+export CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)"
+ARCHS="arm64 x86_64" ./build-quicklooks.sh --build-only
+NOTARY_KEY_PATH=~/AuthKey_XXXXXXXXXX.p8 NOTARY_KEY_ID=XXXXXXXXXX \
+  NOTARY_ISSUER_ID=00000000-0000-0000-0000-000000000000 scripts/notarize.sh
+scripts/package.sh
+```
+
+The signing and notarization steps have not run with real credentials yet.
 
 ## Adding an extension
 
