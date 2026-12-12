@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **TECH** Synced with the maker's release 0.1.1 (upstream/main 40c299e). All
+  our PRs are merged upstream: Markdown (#2), Python/SQL/PHP/JavaScript with
+  minified JavaScript reflow (#5) and folders (#11), with his many review
+  fixes on top (Markdown nesting, safer JavaScript reflow, copied paths escaped
+  per scalar, bounded folder listings). New from upstream: a `VERSION` file
+  (semver), GitHub Actions that build, package and release a `.dmg`/`.zip`,
+  and `scripts/package.sh` and `scripts/notarize.sh`. The source is now
+  identical to upstream; only `tasks/` and this changelog are fork-only.
+
 - **TECH** Synced with the maker's version (upstream/main 5ace817, PR branches
   #5 60a523b and #11 9af68b8, with his updated #2 c065171). New from upstream:
   tests (`Tests/run.sh` with golden files), renderers hardened against damaged

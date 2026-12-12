@@ -39,6 +39,17 @@
 #   ./build-quicklooks.sh              build + install to ~/Applications
 #   ./build-quicklooks.sh --build-only build into ./build, do not install
 #   ./build-quicklooks.sh --uninstall  remove the installed app
+#   ./build-quicklooks.sh --version    print the version and stop
+#
+# The version comes from the VERSION file and follows semver.org.
+#
+# Two environment variables change the build, both meant for a release:
+#
+#   ARCHS="arm64 x86_64"   build a universal binary; default is this Mac only
+#   CODESIGN_IDENTITY="Developer ID Application: Name (TEAMID)"
+#                          sign with that certificate, the hardened runtime
+#                          and a timestamp, as notarization requires; default
+#                          is an ad-hoc signature
 #
 set -euo pipefail
 
@@ -47,6 +58,15 @@ APP_ID="nl.vincentbruijn.devquicklook"
 MIN_MACOS="13.0"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+SEMVER_NUM='(0|[1-9][0-9]*)'
+SEMVER_RE="^${SEMVER_NUM}\\.${SEMVER_NUM}\\.${SEMVER_NUM}(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?\$"
+VERSION="$(tr -d '[:space:]' < "$HERE/VERSION" 2>/dev/null || true)"
+if ! [[ "$VERSION" =~ $SEMVER_RE ]]; then
+  echo "VERSION must hold a semantic version such as 0.1.0, found: '${VERSION}'" >&2
+  exit 1
+fi
+BUNDLE_VERSION="${VERSION%%[-+]*}"
 SRC="$HERE/Sources"
 BUILD="$HERE/build"
 DEST="$HOME/Applications/${APP_NAME}.app"
@@ -104,6 +124,10 @@ unregister() {
 
 INSTALL=1
 case "${1:-}" in
+  --version)
+    echo "$VERSION"
+    exit 0
+    ;;
   --uninstall)
     unregister "$DEST"
     unregister "$LEGACY"
@@ -117,8 +141,23 @@ case "${1:-}" in
   *) echo "unknown option: $1" >&2; exit 64 ;;
 esac
 
-TARGET="$(uname -m)-apple-macos${MIN_MACOS}"
+ARCHS="${ARCHS:-$(uname -m)}"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 APP="$BUILD/${APP_NAME}.app"
+THIN="$BUILD/thin"
+
+# compile <output> <swiftc arguments>: one slice per architecture, then lipo.
+compile() {
+  local out="$1" slices=() arch
+  shift
+  for arch in $ARCHS; do
+    mkdir -p "$THIN/$arch"
+    swiftc -target "${arch}-apple-macos${MIN_MACOS}" -O \
+      -o "$THIN/$arch/$(basename "$out")" "$@"
+    slices+=("$THIN/$arch/$(basename "$out")")
+  done
+  lipo -create "${slices[@]}" -output "$out"
+}
 
 rm -rf "$BUILD"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/PlugIns"
@@ -140,13 +179,10 @@ for spec in "${EXTENSIONS[@]}"; do
   # shellcheck disable=SC2086
   for f in $SHARED $SOURCES; do FILES+=("$SRC/$f"); done
 
-  swiftc \
-    -target "$TARGET" \
+  compile "$APPEX/Contents/MacOS/$EXT_NAME" \
     -module-name "$EXT_NAME" \
-    -O \
     -framework Cocoa -framework Quartz -lsqlite3 -lz \
     -Xlinker -e -Xlinker _NSExtensionMain \
-    -o "$APPEX/Contents/MacOS/$EXT_NAME" \
     "${FILES[@]}"
 
   cat > "$APPEX/Contents/Info.plist" <<PLIST
@@ -163,9 +199,9 @@ for spec in "${EXTENSIONS[@]}"; do
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>${MIN_MACOS}</string>
     <key>NSExtension</key>
@@ -191,13 +227,11 @@ done
 
 # ---------------------------------------------------------------- host app ---
 
-swiftc \
-  -target "$TARGET" \
+compile "$APP/Contents/MacOS/$APP_NAME" \
   -module-name "$APP_NAME" \
-  -O \
   -framework Cocoa \
-  -o "$APP/Contents/MacOS/$APP_NAME" \
   "$SRC/App/DevQuickLookApp.swift"
+rm -rf "$THIN"
 
 # An extension can only claim a type something on the system declares.
 # public.yaml is declared by macOS itself (CoreTypes.bundle). The INI and TOML
@@ -227,9 +261,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>${MIN_MACOS}</string>
     <key>NSHighResolutionCapable</key>
@@ -551,10 +585,15 @@ cat > "$ENTS" <<'PLIST'
 PLIST
 
 # Nested code first, then the container; otherwise the outer seal is stale.
+if [ "$CODESIGN_IDENTITY" = "-" ]; then
+  SIGN_OPTS=(--timestamp=none)
+else
+  SIGN_OPTS=(--options runtime --timestamp)
+fi
 for appex in "$APP"/Contents/PlugIns/*.appex; do
-  codesign --force --sign - --timestamp=none --entitlements "$ENTS" "$appex"
+  codesign --force --sign "$CODESIGN_IDENTITY" "${SIGN_OPTS[@]}" --entitlements "$ENTS" "$appex"
 done
-codesign --force --sign - --timestamp=none --entitlements "$ENTS" "$APP"
+codesign --force --sign "$CODESIGN_IDENTITY" "${SIGN_OPTS[@]}" --entitlements "$ENTS" "$APP"
 codesign --verify --deep --strict "$APP"
 
 echo "Built $APP"

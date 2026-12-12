@@ -13,6 +13,9 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
     private let subtitle = NSTextField(labelWithString: "")
     private var pending: [Int: FolderItem] = [:]   // opened, not yet shown
     private var done = false                        // every subfolder has been read
+    private var stop = StopFlag()                   // of the folder being shown
+
+    deinit { stop.set() }
     private let hiddenToggle = PressCheckbox(checkboxWithTitle: "Show hidden files", target: nil, action: nil)
 
     override func loadView() {
@@ -23,25 +26,40 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
     /// The folder itself is read before the panel shows; its subfolders are
     /// read in the background and fill in as they arrive. On a cold iCloud
     /// folder that can take many seconds, which the panel should not wait for.
+    /// Asked again, for another folder, it starts over: what is still being
+    /// read for the last one stops, and what arrives from it is dropped.
     func preparePreviewOfFile(at url: URL) async throws {
-        let items = try FolderItem.contents(of: url)   // unreadable: Quick Look shows the error
-        let table = FolderTable(items: items)
+        stop.set()
+        let stop = StopFlag()
+        self.stop = stop
+        // Unreadable: Quick Look shows the error.
+        var listing = try await Task.detached(priority: .userInitiated) { [stop] in
+            try FolderListing.read(url, cap: FolderListing.topCap, stop: stop)
+        }.value
+        guard stop === self.stop else { throw CancellationError() }
+        view.subviews.forEach { $0.removeFromSuperview() }
+        list.tableColumns.forEach { list.removeTableColumn($0) }
+        hiddenToggle.state = .off
+        pending = [:]
+        listing.childCap = FolderListing.childCap(subfolders: listing.items.count { $0.isFolder })
+        let table = FolderTable(listing: listing)
         self.table = table
         build(url, table)
-        done = !items.contains { $0.isFolder }
+        done = !listing.items.contains { $0.isFolder }
         showSummary()
-        openSubfolders(items)
+        openSubfolders(listing.items, cap: listing.childCap, stop: stop)
     }
 
-    private func openSubfolders(_ items: [FolderItem]) {
+    private func openSubfolders(_ items: [FolderItem], cap: Int, stop: StopFlag) {
         let folders = items.indices.filter { items[$0].isFolder }
         guard !folders.isEmpty else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             DispatchQueue.concurrentPerform(iterations: folders.count) { n in
-                let opened = items[folders[n]].opened()
-                DispatchQueue.main.async { self?.arrived(opened, at: folders[n]) }
+                if stop.isSet { return }
+                let opened = items[folders[n]].opened(cap: cap, stop: stop)
+                DispatchQueue.main.async { if stop === self?.stop { self?.arrived(opened, at: folders[n]) } }
             }
-            DispatchQueue.main.async { self?.done = true; self?.flush() }
+            DispatchQueue.main.async { if stop === self?.stop { self?.done = true; self?.flush() } }
         }
     }
 
@@ -63,12 +81,13 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
         showSummary()
     }
 
-    /// "23.86 GB · 115 items": the sizes the list shows, so one level deep,
-    /// and every item in the folder, hidden ones included.
+    /// "23.86 GB · 115 items": the files in the folder and in the subfolders
+    /// the list shows, so one level deep, and every item in the folder,
+    /// hidden ones included.
     private func showSummary() {
-        let items = table?.items ?? []
-        let total = FolderTable.format(items.reduce(Int64(0)) { $0 + ($1.size ?? 0) })
-        let count = "\(items.count.formatted()) item\(items.count == 1 ? "" : "s")"
+        let listing = table?.listing ?? FolderListing()
+        let total = FolderTable.format(listing.items.reduce(listing.size) { FolderListing.sum($0, $1.isFolder ? $1.size ?? 0 : 0) })
+        let count = "\(listing.count.formatted()) item\(listing.count == 1 ? "" : "s")"
         subtitle.stringValue = done ? "\(total) \u{00B7} \(count)" : "\(count) \u{00B7} reading subfolders\u{2026}"
     }
 

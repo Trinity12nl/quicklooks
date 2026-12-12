@@ -26,6 +26,11 @@ enum PlainTextRenderer {
         /// Minified code (a line over 5,000 characters) gets line breaks
         /// first, like the XML previewer does: see CodeReflow.
         var reflowsMinified = false
+        /// PHP: `#[` opens an attribute, not a comment.
+        var hashAttributes = false
+        /// Python: a comment starts at its marker wherever that is, as in
+        /// `x = 1# one`. Elsewhere a `#` inside a word is part of it.
+        var commentsAnywhere = false
 
         /// No colour at all, just the gutter. For text we know nothing about.
         static let plain = Syntax()
@@ -128,12 +133,14 @@ enum PlainTextRenderer {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let data = try handle.read(upToCount: maxBytes) ?? Data()
-        let truncated = (totalBytes ?? 0) > data.count
+        var truncated = (totalBytes ?? 0) > data.count
         let decoded = try TextSource.decode(data, truncated: truncated)
         var text = decoded.text
         var notes = decoded.note.map { [$0] } ?? []
         if CodeReflow.isMinified(text, limit: TextSource.maxLineLength) {
-            text = CodeReflow.reflow(text, maxLines: maxLines)
+            let reflowed = CodeReflow.reflow(text, maxLines: maxLines)
+            text = reflowed.text
+            truncated = truncated || reflowed.stoppedEarly
             notes.append("minified, line breaks added")
         }
         return TextSource(text: text, totalBytes: totalBytes, truncated: truncated, notes: notes, maxLines: maxLines)
@@ -272,7 +279,9 @@ enum PlainTextRenderer {
     private static func startsComment(_ prefix: [Unit], _ c: [Unit], at i: Int,
                                       _ lineStart: Int, _ syntax: Syntax) -> Bool {
         guard matches(prefix, c, at: i) else { return false }
+        if syntax.hashAttributes, prefix == [unit("#")], i + 1 < c.count, c[i + 1] == unit("[") { return false }
         if syntax.commentsOnlyAtLineStart { return i == lineStart }
+        if syntax.commentsAnywhere { return true }
         guard i > 0 else { return true }
         let before = c[i - 1]
         if prefix == slashes { return before != colon }
